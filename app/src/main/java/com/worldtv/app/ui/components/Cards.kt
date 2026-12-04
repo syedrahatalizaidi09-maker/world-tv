@@ -30,6 +30,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
@@ -41,6 +43,8 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.worldtv.app.data.Channel
 import com.worldtv.app.data.Country
+import com.worldtv.app.data.Health
+import com.worldtv.app.data.flagOf
 
 @Composable
 fun CountryCard(country: Country, onClick: () -> Unit) {
@@ -75,7 +79,10 @@ fun CountryCard(country: Country, onClick: () -> Unit) {
 fun ChannelGrid(
     channels: List<Channel>,
     favorites: List<Channel>,
+    health: Map<String, Health>,
     contentPadding: PaddingValues,
+    showCountry: Boolean,
+    onVisible: (Channel) -> Unit,
     onPlay: (Int) -> Unit,
     onToggleFavorite: (Channel) -> Unit
 ) {
@@ -88,9 +95,12 @@ fun ChannelGrid(
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         itemsIndexed(channels, key = { _, c -> c.url }) { index, channel ->
+            LaunchedEffect(channel.url) { onVisible(channel) }
             ChannelCard(
                 channel = channel,
                 isFavorite = channel.url in favUrls,
+                health = health[channel.url],
+                showCountry = showCountry,
                 onClick = { onPlay(index) },
                 onToggleFavorite = { onToggleFavorite(channel) }
             )
@@ -99,7 +109,14 @@ fun ChannelGrid(
 }
 
 @Composable
-fun ChannelCard(channel: Channel, isFavorite: Boolean, onClick: () -> Unit, onToggleFavorite: () -> Unit) {
+fun ChannelCard(
+    channel: Channel,
+    isFavorite: Boolean,
+    health: Health?,
+    showCountry: Boolean,
+    onClick: () -> Unit,
+    onToggleFavorite: () -> Unit
+) {
     Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -132,6 +149,7 @@ fun ChannelCard(channel: Channel, isFavorite: Boolean, onClick: () -> Unit, onTo
                         .padding(14.dp)
                 )
             }
+            HealthBadge(health, Modifier.align(Alignment.TopStart).padding(6.dp))
             IconButton(
                 onClick = onToggleFavorite,
                 modifier = Modifier
@@ -155,13 +173,34 @@ fun ChannelCard(channel: Channel, isFavorite: Boolean, onClick: () -> Unit, onTo
                 overflow = TextOverflow.Ellipsis
             )
             Text(
-                channel.category,
+                if (showCountry && channel.countryCode.isNotBlank())
+                    "${flagOf(channel.countryCode)} ${channel.countryCode} • ${channel.category}"
+                else channel.category,
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1
             )
         }
     }
+}
+
+/** Chhota sa "LIVE" / "OFFLINE" nishan. */
+@Composable
+fun HealthBadge(health: Health?, modifier: Modifier = Modifier) {
+    val (label, color) = when (health) {
+        Health.ONLINE -> "LIVE" to Color(0xFF2E7D32)
+        Health.OFFLINE -> "OFFLINE" to Color(0xFF616161)
+        else -> return
+    }
+    Text(
+        label,
+        color = Color.White,
+        fontSize = 9.sp,
+        fontWeight = FontWeight.Bold,
+        modifier = modifier
+            .background(color, RoundedCornerShape(4.dp))
+            .padding(horizontal = 5.dp, vertical = 1.dp)
+    )
 }
 
 @Composable
@@ -206,15 +245,4 @@ fun MessageView(
             }
         }
     }
-}
-
-/** Search box. */
-@Composable
-fun SearchRow(content: @Composable () -> Unit) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) { content() }
 }

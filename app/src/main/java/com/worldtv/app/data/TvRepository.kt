@@ -28,15 +28,45 @@ class TvRepository {
         list.filter { it.code.isNotBlank() }.sortedBy { it.name }
     }
 
-    suspend fun fetchChannels(countryCode: String): List<Channel> = withContext(Dispatchers.IO) {
-        val url = PLAYLIST_URL.format(countryCode.lowercase(Locale.ROOT))
-        parseM3u(httpGet(url), countryCode)
+    suspend fun fetchChannels(source: Source): List<Channel> = withContext(Dispatchers.IO) {
+        when (source) {
+            is Source.ByCountry -> parseM3u(
+                httpGet(COUNTRY_PLAYLIST.format(source.code.lowercase(Locale.ROOT))),
+                defaultCountry = source.code
+            )
+            is Source.ByCategory -> parseM3u(
+                httpGet(CATEGORY_PLAYLIST.format(source.id.lowercase(Locale.ROOT))),
+                defaultCountry = ""
+            )
+        }
+    }
+
+    /** Stream ka link khul raha hai ya nahi (jaldi check). */
+    suspend fun isStreamAlive(channel: Channel): Boolean = withContext(Dispatchers.IO) {
+        var c: HttpURLConnection? = null
+        try {
+            c = URL(channel.url).openConnection() as HttpURLConnection
+            c.connectTimeout = 7_000
+            c.readTimeout = 7_000
+            c.instanceFollowRedirects = true
+            c.setRequestProperty("User-Agent", channel.userAgent ?: BROWSER_UA)
+            channel.referrer?.let { c.setRequestProperty("Referer", it) }
+            val code = c.responseCode
+            if (code in 300..399) return@withContext true   // http -> https redirect
+            if (code !in 200..299) return@withContext false
+            val buf = ByteArray(256)
+            c.inputStream.use { it.read(buf) } > 0
+        } catch (e: Exception) {
+            false
+        } finally {
+            c?.disconnect()
+        }
     }
 
     private fun httpGet(url: String): String {
         val c = URL(url).openConnection() as HttpURLConnection
         c.connectTimeout = 15_000
-        c.readTimeout = 25_000
+        c.readTimeout = 30_000
         c.setRequestProperty("User-Agent", "WorldTV/1.0 (Android)")
         try {
             val code = c.responseCode
@@ -49,17 +79,28 @@ class TvRepository {
     }
 
     companion object {
+        const val BROWSER_UA =
+            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
+
         private const val COUNTRIES_URL = "https://iptv-org.github.io/api/countries.json"
-        private const val PLAYLIST_URL = "https://iptv-org.github.io/iptv/countries/%s.m3u"
+        private const val COUNTRY_PLAYLIST = "https://iptv-org.github.io/iptv/countries/%s.m3u"
+        private const val CATEGORY_PLAYLIST = "https://iptv-org.github.io/iptv/categories/%s.m3u"
 
         private val ATTR = Regex("""([\w-]+)="([^"]*)"""")
 
+        /** "ARYNews.pk@SD" -> "PK" */
+        private fun countryFromTvgId(tvgId: String): String {
+            val code = tvgId.substringBefore('@').substringAfterLast('.', "")
+            return if (code.length == 2 && code.all { it.isLetter() }) code.uppercase(Locale.ROOT) else ""
+        }
+
         /** M3U playlist ko channels ki list mein badalta hai. */
-        fun parseM3u(text: String, countryCode: String): List<Channel> {
+        fun parseM3u(text: String, defaultCountry: String): List<Channel> {
             val out = ArrayList<Channel>()
             var name: String? = null
             var logo = ""
             var category = ""
+            var country = ""
             var userAgent: String? = null
             var referrer: String? = null
 
@@ -75,6 +116,7 @@ class TvRepository {
                             .split(';').firstOrNull().orEmpty()
                             .ifBlank { "Other" }
                             .let { if (it.equals("Undefined", true)) "Other" else it }
+                        country = countryFromTvgId(attrs["tvg-id"].orEmpty()).ifBlank { defaultCountry.uppercase(Locale.ROOT) }
                         userAgent = attrs["user-agent"] ?: attrs["http-user-agent"]
                         referrer = attrs["http-referrer"] ?: attrs["referrer"]
                     }
@@ -84,13 +126,14 @@ class TvRepository {
                         referrer = line.substringAfter("=")
                     line.isNotEmpty() && !line.startsWith("#") -> {
                         val n = name
-                        if (n != null && (line.startsWith("http://") || line.startsWith("https://"))) {
+                        val adult = category.equals("XXX", true)
+                        if (n != null && !adult && (line.startsWith("http://") || line.startsWith("https://"))) {
                             out += Channel(
                                 name = n.ifBlank { "Channel" },
                                 url = line,
                                 logo = logo,
                                 category = category,
-                                countryCode = countryCode.uppercase(Locale.ROOT),
+                                countryCode = country,
                                 userAgent = userAgent,
                                 referrer = referrer
                             )

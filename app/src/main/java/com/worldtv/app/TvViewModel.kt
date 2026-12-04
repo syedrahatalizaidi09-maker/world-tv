@@ -10,13 +10,18 @@ import androidx.lifecycle.viewModelScope
 import com.worldtv.app.data.Channel
 import com.worldtv.app.data.Country
 import com.worldtv.app.data.FavoritesStore
+import com.worldtv.app.data.Health
 import com.worldtv.app.data.Load
+import com.worldtv.app.data.Source
 import com.worldtv.app.data.TvRepository
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 
 class TvViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -32,9 +37,14 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     private val _favorites = MutableStateFlow(favStore.load())
     val favorites: StateFlow<List<Channel>> = _favorites.asStateFlow()
 
+    /** Har channel ka haal: checking / live / offline. */
+    private val _health = MutableStateFlow<Map<String, Health>>(emptyMap())
+    val health: StateFlow<Map<String, Health>> = _health.asStateFlow()
+    private val checkLimit = Semaphore(6)
+
     private val channelCache = mutableMapOf<String, List<Channel>>()
     private var channelJob: Job? = null
-    private var loadedCode: String? = null
+    private var loadedKey: String? = null
 
     /** Player ki channel list aur mojooda channel. */
     var playQueue by mutableStateOf<List<Channel>>(emptyList())
@@ -56,19 +66,21 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun loadChannels(code: String, force: Boolean = false) {
-        if (!force && loadedCode == code && _channels.value is Load.Ok) return
-        loadedCode = code
-        channelCache[code]?.takeIf { !force }?.let {
+    fun loadChannels(source: Source, force: Boolean = false) {
+        val key = source.key
+        if (!force && loadedKey == key && _channels.value is Load.Ok) return
+        loadedKey = key
+        channelCache[key]?.takeIf { !force }?.let {
             _channels.value = Load.Ok(it)
             return
         }
         channelJob?.cancel()
         _channels.value = Load.Loading
+        if (force) _health.value = emptyMap()
         channelJob = viewModelScope.launch {
             _channels.value = try {
-                val list = repo.fetchChannels(code)
-                channelCache[code] = list
+                val list = repo.fetchChannels(source)
+                channelCache[key] = list
                 Load.Ok(list)
             } catch (e: Exception) {
                 Load.Error("Couldn't load channels. Check your internet connection and try again.")
@@ -76,12 +88,24 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Card screen par aaye to us channel ko check karo (ek dafa). */
+    fun checkChannel(channel: Channel) {
+        if (_health.value.containsKey(channel.url)) return
+        _health.update { it + (channel.url to Health.CHECKING) }
+        viewModelScope.launch {
+            val alive = checkLimit.withPermit { repo.isStreamAlive(channel) }
+            _health.update { it + (channel.url to if (alive) Health.ONLINE else Health.OFFLINE) }
+        }
+    }
+
+    fun markHealth(channel: Channel, health: Health) {
+        _health.update { it + (channel.url to health) }
+    }
+
     fun play(list: List<Channel>, index: Int) {
         playQueue = list
         playIndex = index.coerceIn(0, (list.size - 1).coerceAtLeast(0))
     }
-
-    fun isFavorite(channel: Channel): Boolean = _favorites.value.any { it.url == channel.url }
 
     fun toggleFavorite(channel: Channel) {
         val current = _favorites.value

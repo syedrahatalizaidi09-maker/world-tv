@@ -66,9 +66,16 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import androidx.navigation.NavController
 import com.worldtv.app.TvViewModel
+import com.worldtv.app.data.Health
+import com.worldtv.app.data.TvRepository
+import android.net.Uri
+import androidx.compose.runtime.rememberUpdatedState
 
-private const val DEFAULT_UA =
-    "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
+private const val DEFAULT_UA = TvRepository.BROWSER_UA
+private const val VLC_UA = "VLC/3.0.20 LibVLC/3.0.20"
+
+/** Channel na chale to 3 mukhtalif tareeqon se koshish. */
+private const val MAX_ATTEMPT = 2
 
 private fun Context.findActivity(): Activity? {
     var c: Context? = this
@@ -95,6 +102,11 @@ fun PlayerScreen(vm: TvViewModel, nav: NavController) {
     val channel = queue[index.coerceIn(0, queue.lastIndex)]
     val isFav = favorites.any { it.url == channel.url }
 
+    val attemptState = remember(channel.url) { mutableIntStateOf(0) }
+    val attempt by attemptState
+    val latestChannel by rememberUpdatedState(channel)
+    val latestAttempt by rememberUpdatedState(attemptState)
+
     var error by remember { mutableStateOf<String?>(null) }
     var buffering by remember { mutableStateOf(true) }
     var overlayVisible by remember { mutableStateOf(true) }
@@ -119,13 +131,29 @@ fun PlayerScreen(vm: TvViewModel, nav: NavController) {
     DisposableEffect(player) {
         val listener = object : Player.Listener {
             override fun onPlayerError(e: PlaybackException) {
+                // Live stream peeche reh gaya: seedha live par wapas
+                if (e.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
+                    player.seekToDefaultPosition()
+                    player.prepare()
+                    return
+                }
+                val tries = latestAttempt
+                if (tries.intValue < MAX_ATTEMPT) {
+                    tries.intValue += 1          // dusre tareeqe se dobara koshish
+                    return
+                }
                 buffering = false
-                error = "This channel is not available right now.\nIt may be offline or blocked in your region."
+                vm.markHealth(latestChannel, Health.OFFLINE)
+                error = "This channel is not available right now.\n" +
+                    "It may be offline or blocked in your region.\n(${e.errorCodeName})"
             }
 
             override fun onPlaybackStateChanged(state: Int) {
                 buffering = state == Player.STATE_BUFFERING
-                if (state == Player.STATE_READY) error = null
+                if (state == Player.STATE_READY) {
+                    error = null
+                    vm.markHealth(latestChannel, Health.ONLINE)
+                }
             }
         }
         player.addListener(listener)
@@ -153,20 +181,37 @@ fun PlayerScreen(vm: TvViewModel, nav: NavController) {
     }
 
     // Channel badalne par naya stream
-    LaunchedEffect(channel.url) {
+    LaunchedEffect(channel.url, attempt) {
         error = null
         buffering = true
         vm.playIndex = index
-        val dataSource = DefaultHttpDataSource.Factory()
-            .setUserAgent(channel.userAgent ?: DEFAULT_UA)
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(15_000)
-            .setReadTimeoutMs(15_000)
-        channel.referrer?.let { dataSource.setDefaultRequestProperties(mapOf("Referer" to it)) }
 
+        // Koshish 0: playlist wali settings
+        // Koshish 1: VLC user-agent (kai servers sirf isay chalne dete hain)
+        // Koshish 2: site ka Referer/Origin header
+        val userAgent = when (attempt) {
+            1 -> VLC_UA
+            else -> channel.userAgent ?: DEFAULT_UA
+        }
+        val headers = mutableMapOf<String, String>()
+        channel.referrer?.let { headers["Referer"] = it }
+        if (attempt == 2 && channel.referrer == null) {
+            val uri = Uri.parse(channel.url)
+            val origin = "${uri.scheme}://${uri.host}"
+            headers["Referer"] = "$origin/"
+            headers["Origin"] = origin
+        }
+        val dataSource = DefaultHttpDataSource.Factory()
+            .setUserAgent(userAgent)
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(12_000)
+            .setReadTimeoutMs(12_000)
+        if (headers.isNotEmpty()) dataSource.setDefaultRequestProperties(headers)
+
+        val forceHls = attempt == 0 && channel.url.contains(".m3u8", ignoreCase = true)
         val item = MediaItem.Builder()
             .setUri(channel.url)
-            .apply { if (channel.url.contains(".m3u8", ignoreCase = true)) setMimeType(MimeTypes.APPLICATION_M3U8) }
+            .apply { if (forceHls) setMimeType(MimeTypes.APPLICATION_M3U8) }
             .build()
         player.setMediaSource(DefaultMediaSourceFactory(dataSource).createMediaSource(item))
         player.prepare()
@@ -223,7 +268,8 @@ fun PlayerScreen(vm: TvViewModel, nav: NavController) {
                         maxLines = 1, overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        "${channel.category} • ${index + 1}/${queue.size}",
+                        if (attempt > 0 && error == null) "Trying another way… (${attempt + 1}/3)"
+                        else "${channel.category} • ${index + 1}/${queue.size}",
                         color = Color.White.copy(alpha = 0.7f),
                         style = MaterialTheme.typography.labelSmall
                     )
@@ -259,8 +305,12 @@ fun PlayerScreen(vm: TvViewModel, nav: NavController) {
                     OutlinedButton(onClick = {
                         error = null
                         buffering = true
-                        player.prepare()
-                        player.play()
+                        if (attemptState.intValue == 0) {
+                            player.prepare()
+                            player.play()
+                        } else {
+                            attemptState.intValue = 0   // shuru se dobara
+                        }
                     }) { Text("Retry", color = Color.White) }
                     Spacer(Modifier.width(12.dp))
                     Button(onClick = { next() }) { Text("Next channel") }
